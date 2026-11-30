@@ -73,6 +73,13 @@ logger = logging.getLogger(__name__)
 # Minimum gap between calls on the same TS — handles Talker Alias VOICE_HEAD churn
 TS_CLEAR_TIME = 0.2
 
+# MASTER mode: seconds without a keepalive before a peer is de-registered.
+MASTER_PEER_TIMEOUT = 120
+
+# MASTER mode: number of initial keepalive gaps used to calibrate a peer's
+# keepalive cadence (median) before any loss is counted.
+PING_WARMUP = 4
+
 # Global systems dict (populated by mk_ipsc_systems)
 systems = {}
 
@@ -589,7 +596,7 @@ class IPSC(asyncio.DatagramProtocol):
         # Dashboard-reporting state (mirrors hblink3):
         #   _reported_peers -- radio_ids last reported 'connected' via send_peer,
         #     so the maintenance-loop reconciliation sweep emits deltas only on change.
-        #   _ping_q -- radio_id -> {'ev': deque[(ts, missed)], 'base': float, 'warm': list}
+        #   _ping_q -- radio_id -> {'ev': deque[(ts, missed)], 'last': float|None, 'base': float, 'warm': list}
         #     sliding window of keepalive observations feeding the PING_LOSS metric.
         self._reported_peers = set()
         self._ping_q = {}
@@ -1128,15 +1135,15 @@ class IPSC(asyncio.DatagramProtocol):
     # -----------------------------------------------------------------------
     # Ping-loss quality metric (mirrors hblink3's per-repeater PING_LOSS).
     # Detects a peer/master that STAYS CONNECTED but loses keepalives (lossy link
-    # -> choppy audio), which a simple up/down status never shows. hblink3 has to
-    # self-calibrate an unknown repeater ping cadence; IPSC's keepalive cadence is
-    # known -- ALIVE_TIMER -- so we use it directly as the expected interval. One
-    # uniform path serves BOTH roles: we note every keepalive-class packet OBSERVED
-    # from a radio and infer how many were lost in the gap since the previous one.
-    # MASTER mode observes peers' MASTER_ALIVE_REQs; PEER mode observes the master's
-    # / peers' *_ALIVE_REPLYs to our requests -- either way a lost keepalive widens
-    # the gap by (about) one interval. Window is a deque pruned to PING_LOSS_WINDOW
-    # minutes; loss% = missed / (received + missed).
+    # -> choppy audio), which a simple up/down status never shows. Every
+    # keepalive-class packet observed from a radio is noted, and the number lost in
+    # the gap since the previous one is inferred from the expected interval.
+    # PEER mode observes replies to our own requests, so the interval is
+    # ALIVE_TIMER. MASTER mode observes keepalives the peers send on their own
+    # schedule (MOTOTRBO repeaters: fixed 15s; other IPSC peers: their own timer),
+    # so the interval is self-calibrated per peer from the median of its first
+    # PING_WARMUP gaps, then tracks drift. Window is a deque pruned to
+    # PING_LOSS_WINDOW minutes; loss% = missed / (received + missed).
     # -----------------------------------------------------------------------
     def _ping_loss_window_secs(self):
         return min(60, max(1, self._CONFIG['GLOBAL'].get('PING_LOSS_WINDOW', 5))) * 60
@@ -1148,23 +1155,46 @@ class IPSC(asyncio.DatagramProtocol):
 
     def _note_keepalive(self, _radio_id, _now=None):
         now = time() if _now is None else _now
-        base = self._local['ALIVE_TIMER'] or 0
         st = self._ping_q.get(_radio_id)
         if st is None:
-            st = self._ping_q[_radio_id] = {'ev': deque(), 'last': 0.0}
-        gap = (now - st['last']) if st['last'] else 0.0
-        # Between base*1.5 (jitter guard) and the keepalive-timeout horizon, infer
-        # how many keepalives were lost in the gap. A gap beyond the horizon means
-        # the session lapsed (peer was down / re-registered) -- that is a disconnect,
-        # not a lossy link, so don't attribute the downtime as loss; start fresh.
-        horizon = base * (self._local.get('MAX_MISSED', 5) + 1)
-        if base > 0 and base * 1.5 < gap <= horizon:
-            missed = max(0, round(gap / base) - 1)
-        else:
-            missed = 0
-        st['ev'].append((now, missed))
+            st = self._ping_q[_radio_id] = {'ev': deque(), 'last': None,
+                                            'base': 0.0, 'warm': []}
+        gap = (now - st['last']) if st['last'] is not None else 0.0
         st['last'] = now
+        if self._local['MASTER_PEER']:
+            missed = self._calibrated_missed(st, gap)
+        else:
+            missed = self._fixed_missed(gap)
+        st['ev'].append((now, missed))
         self._prune_pings(st['ev'], now)
+
+    # PEER mode: the interval is our own ALIVE_TIMER. Between base*1.5 (jitter
+    # guard) and the keepalive-timeout horizon, infer how many keepalives were lost.
+    # A gap beyond the horizon means the session lapsed (disconnect, not loss).
+    def _fixed_missed(self, _gap):
+        base = self._local['ALIVE_TIMER'] or 0
+        horizon = base * (self._local.get('MAX_MISSED', 5) + 1)
+        if base > 0 and base * 1.5 < _gap <= horizon:
+            return max(0, round(_gap / base) - 1)
+        return 0
+
+    # MASTER mode: the interval is calibrated per peer. A gap beyond
+    # MASTER_PEER_TIMEOUT means the peer was de-registered, so calibration restarts.
+    def _calibrated_missed(self, _st, _gap):
+        if _gap > MASTER_PEER_TIMEOUT:
+            _st['base'], _st['warm'] = 0.0, []
+            return 0
+        if _st['base'] <= 0:
+            if _gap > 0:
+                _st['warm'].append(_gap)
+                if len(_st['warm']) >= PING_WARMUP:
+                    _st['base'] = sorted(_st['warm'])[len(_st['warm']) // 2]
+                    _st['warm'] = None
+            return 0
+        if _gap <= _st['base'] * 1.5:
+            _st['base'] = 0.9 * _st['base'] + 0.1 * _gap
+            return 0
+        return round(_gap / _st['base']) - 1
 
     def _ping_loss_pct(self, _radio_id, _now):
         st = self._ping_q.get(_radio_id)
@@ -1218,7 +1248,7 @@ class IPSC(asyncio.DatagramProtocol):
             delta = update_time - self._peers[peer]['STATUS']['KEEP_ALIVE_RX_TIME']
             logger.debug('(%s) Time since last KA from Peer %s: %ss',
                          self._system, int_id(peer), delta)
-            if delta > 120:
+            if delta > MASTER_PEER_TIMEOUT:
                 self.de_register_peer(peer)
                 self.send_to_ipsc(self.PEER_LIST_REPLY_PKT + build_peer_list(self._peers))
                 logger.warning('(%s) Timeout exceeded for Peer %s — de-registering',

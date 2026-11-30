@@ -349,17 +349,18 @@ class TestPeerEvents(unittest.TestCase):
 # Ping-loss quality metric (keepalive loss over a sliding window)
 # ---------------------------------------------------------------------------
 
-class TestPingLoss(unittest.TestCase):
-    """_note_keepalive/_ping_loss_pct infer keepalive loss from the gap between
-    observed keepalives vs the known ALIVE_TIMER cadence (5s in make_system)."""
+class TestPingLossPeerMode(unittest.TestCase):
+    """PEER mode: keepalive loss is inferred from gaps between replies to our own
+    requests, against the known ALIVE_TIMER cadence (5s in make_system)."""
 
     def setUp(self):
         cfg = make_config({
-            'S': make_system(MASTER_ID, '127.0.0.1', 50100, master_peer=True),
+            'S': make_system(PEER_A_ID, '127.0.0.1', 50200, master_peer=False,
+                             master_ip='127.0.0.1', master_port=50100),
         })
         self.proto = IPSC('S', cfg, None)
         self.proto.transport = MockDatagramTransport()
-        self.rid = PEER_A_ID_B
+        self.rid = MASTER_ID_B
 
     def feed(self, *times):
         for t in times:
@@ -385,12 +386,78 @@ class TestPingLoss(unittest.TestCase):
         # received=3 events, missed=2 -> 2/(3+2) = 40%
         self.assertEqual(self.proto._ping_loss_pct(self.rid, 20), 40)
 
+    def test_gap_beyond_horizon_is_disconnect_not_loss(self):
+        self.feed(0, 5, 100)                             # 95s > 5*(5+1) -> lapsed session
+        self.assertEqual(self.proto._ping_loss_pct(self.rid, 100), 0)
+
     def test_window_prunes_old_loss(self):
         # PING_LOSS_WINDOW defaults to 5 min (300s). Loss at t~20 ages out by t~400.
         self.feed(0, 5, 20)
         self.assertGreater(self.proto._ping_loss_pct(self.rid, 20), 0)
         self.feed(400, 405, 410)                         # fresh clean pings well past the window
         self.assertEqual(self.proto._ping_loss_pct(self.rid, 410), 0)
+
+
+class TestPingLossMasterMode(unittest.TestCase):
+    """MASTER mode: peers send keepalives on their own schedule, so the expected
+    interval is calibrated per peer (median of the first PING_WARMUP gaps)."""
+
+    def setUp(self):
+        cfg = make_config({
+            'S': make_system(MASTER_ID, '127.0.0.1', 50100, master_peer=True),
+        })
+        self.proto = IPSC('S', cfg, None)
+        self.proto.transport = MockDatagramTransport()
+        self.rid = PEER_A_ID_B
+
+    def feed(self, *times):
+        for t in times:
+            self.proto._note_keepalive(self.rid, _now=t)
+
+    def test_mototrbo_15s_cadence_is_zero_loss(self):
+        # MOTOTRBO repeaters keepalive the master every 15s regardless of
+        # ALIVE_TIMER (5s here); this read 67% before calibration.
+        self.feed(*range(0, 300, 15))
+        self.assertEqual(self.proto._ping_loss_pct(self.rid, 285), 0)
+        self.assertAlmostEqual(self.proto._ping_q[self.rid]['base'], 15.0)
+
+    def test_fast_peer_cadence_calibrates(self):
+        self.feed(*range(0, 60, 5))                      # e.g. a dmrlink3 PEER at 5s
+        self.assertAlmostEqual(self.proto._ping_q[self.rid]['base'], 5.0)
+        self.feed(70)                                    # 15s gap -> 2 lost
+        self.assertEqual(self.proto._ping_q[self.rid]['ev'][-1][1], 2)
+
+    def test_no_loss_counted_during_warmup(self):
+        self.feed(0, 15, 60)                             # long gap before base is known
+        self.assertEqual(self.proto._ping_q[self.rid]['base'], 0.0)
+        self.assertEqual(self.proto._ping_loss_pct(self.rid, 60), 0)
+
+    def test_median_rejects_odd_warmup_gap(self):
+        self.feed(0, 15, 30, 75, 90)                     # gaps 15,15,45,15 -> median 15
+        self.assertAlmostEqual(self.proto._ping_q[self.rid]['base'], 15.0)
+
+    def test_gap_infers_missed_after_calibration(self):
+        self.feed(0, 15, 30, 45, 60)                     # calibrated at 15s
+        self.feed(105)                                   # 45s gap -> 2 lost
+        st = self.proto._ping_q[self.rid]
+        self.assertEqual(st['ev'][-1][1], 2)
+        # received=6, missed=2 -> 2/8 = 25%
+        self.assertEqual(self.proto._ping_loss_pct(self.rid, 105), 25)
+
+    def test_jitter_tracks_drift_not_loss(self):
+        self.feed(0, 15, 30, 45, 60, 80)                 # 20s < 15*1.5 -> drift, not loss
+        st = self.proto._ping_q[self.rid]
+        self.assertEqual(st['ev'][-1][1], 0)
+        self.assertAlmostEqual(st['base'], 15.5)
+
+    def test_gap_beyond_timeout_restarts_calibration(self):
+        self.feed(0, 15, 30, 45, 60)
+        self.feed(300)                                   # 240s > MASTER_PEER_TIMEOUT
+        st = self.proto._ping_q[self.rid]
+        self.assertEqual(st['ev'][-1][1], 0)
+        self.assertEqual(st['base'], 0.0)
+
+class TestPingLossReporting(unittest.TestCase):
 
     def test_report_maintenance_sets_ping_loss_on_connected_peer(self):
         cfg = make_config({'S': make_system(MASTER_ID, '127.0.0.1', 50100, master_peer=True)})
@@ -400,11 +467,13 @@ class TestPingLoss(unittest.TestCase):
         # Inject a lossy keepalive history near wall-clock now, so it stays inside
         # the window when report_maintenance() refreshes against real time().
         now = time()
-        proto._note_keepalive(PEER_A_ID_B, _now=now - 15)  # first: no prior gap
-        proto._note_keepalive(PEER_A_ID_B, _now=now - 10)  # +5s clean
-        proto._note_keepalive(PEER_A_ID_B, _now=now)       # +10s gap -> 1 missed
+        for t in (-90, -75, -60, -45, -30):                # calibrates at 15s
+            proto._note_keepalive(PEER_A_ID_B, _now=now + t)
+        proto._note_keepalive(PEER_A_ID_B, _now=now)       # +30s gap -> 1 missed
         proto.report_maintenance()
         self.assertGreater(proto._peers[PEER_A_ID_B]['STATUS']['PING_LOSS'], 0)
+
+
 
 
 if __name__ == '__main__':

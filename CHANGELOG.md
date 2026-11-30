@@ -3,6 +3,15 @@
 Notable changes to DMRlink3. This is the first tagged release; it establishes a
 baseline of the current state rather than enumerating the project's full history.
 
+## [Unreleased]
+
+### Fixed
+- MASTER-mode ping-loss no longer reports false loss for peers whose keepalive
+  cadence differs from our `ALIVE_TIMER`. MOTOTRBO repeaters keepalive the master
+  at a fixed 15s, which read as a steady 67% with `ALIVE_TIMER: 5`. The expected
+  interval is now calibrated per peer (median of the first four gaps, then tracks
+  drift). PEER mode is unchanged.
+
 ## [3.0.0] — 2026-07-12
 
 First tagged release. Highlights of the current state:
